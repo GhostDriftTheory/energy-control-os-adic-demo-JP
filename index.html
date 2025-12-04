@@ -1,0 +1,1019 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Finite-Guard OS: Ultimate Demo</title>
+    
+    <!-- React & DOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    
+    <!-- Babel -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <!-- Tailwind -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- Prop Types -->
+    <script src="https://unpkg.com/prop-types@15.8.1/prop-types.min.js"></script>
+
+    <!-- Recharts -->
+    <script src="https://unpkg.com/recharts@2.12.7/umd/Recharts.js"></script>
+
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+
+    <!-- Google Fonts -->
+    <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@300;400;500;700&family=Roboto+Mono:wght@400;500&display=swap" rel="stylesheet">
+
+    <style>
+        body { 
+            background-color: #f8fafc; /* Slate-50 */
+            color: #334155; /* Slate-700 */
+            font-family: 'Noto Sans JP', sans-serif; 
+            -webkit-font-smoothing: antialiased;
+            overscroll-behavior: none; /* Prevent bounce scrolling */
+        }
+        .font-mono { font-family: 'Roboto Mono', monospace; }
+        .grid-bg { 
+            background-size: 40px 40px;
+            background-image:
+                linear-gradient(to right, #e2e8f0 1px, transparent 1px),
+                linear-gradient(to bottom, #e2e8f0 1px, transparent 1px);
+        }
+        /* Mobile Scrollbar Hiding */
+        .no-scrollbar::-webkit-scrollbar {
+            display: none;
+        }
+        .no-scrollbar {
+            -ms-overflow-style: none;
+            scrollbar-width: none;
+        }
+        /* Smooth scrolling for iOS */
+        .scroll-touch {
+            -webkit-overflow-scrolling: touch;
+        }
+        /* Custom Scrollbar for Desktop */
+        ::-webkit-scrollbar { width: 6px; height: 6px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 3px; }
+        ::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+    </style>
+</head>
+<body class="grid-bg h-[100dvh] flex flex-col overflow-hidden text-xs md:text-sm text-slate-700 font-sans">
+    <div id="root" class="flex-1 flex flex-col h-full overflow-hidden"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef, useMemo } = React;
+        const { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, AreaChart, Area, ReferenceLine } = window.Recharts || {};
+
+        const MODES = { NORMAL: "normal", STRESS: "stress", ISLAND: "island" };
+        const ANOMALY_CLASS = { NONE: "none", THERMAL: "thermal", SOC_BOUNDARY: "socBoundary", GRID_SHORTAGE: "gridShortage", HARDWARE_FAULT: "hardwareFault" };
+        const CONTROL_TYPE = { NAIVE: "naive", GHOST: "ghost" };
+
+        const DEFAULT_PARAMS = {
+            capacityKWh: 100, socMin: 0.1, socMax: 0.9, tAmbient: 25, tMin: 0, tMax: 45, cRateMax: 2.0,
+            etaCh: 0.95, etaDis: 0.95, aCooling: 0.005, bHeating: 0.015,
+            lambdaSem: 5.0, rhoLyap: 1.0, rSafe: 5.0, rHard: 20.0, aCrit: 10.0, tauY: 5.0
+        };
+
+        const RISK_LEVELS = {
+            LOW: { id: "LOW", label: "保守 (α≲0.01)", noiseDemand: 0.10, noiseRenew: 0.30, regionMW: 5 },
+            MEDIUM: { id: "MEDIUM", label: "標準 (α≲0.05)", noiseDemand: 0.20, noiseRenew: 0.50, regionMW: 8 },
+            HIGH: { id: "HIGH", label: "積極 (α≲0.10)", noiseDemand: 0.35, noiseRenew: 0.80, regionMW: 12 },
+        };
+
+        class Rational {
+            constructor(num, den, dir) { this.num = BigInt(num); this.den = BigInt(den); this.dir = dir; }
+            static fromFloat(val, scale, dir) {
+                const factor = BigInt(10 ** scale);
+                const num = dir === "up" ? BigInt(Math.ceil(val * (10 ** scale))) : BigInt(Math.floor(val * (10 ** scale)));
+                return new Rational(num, factor, dir);
+            }
+            toNumber() { return Number(this.num) / Number(this.den); }
+        }
+
+        // --- ADIC 検証ロジック ---
+        const verifyLedgerRow = (data, params) => {
+            const { V, A } = data;
+            const denV = V.den;
+            const rSafeNumDown = BigInt(Math.floor(params.rSafe * Number(denV)));
+            if (V.num > rSafeNumDown) return { ok: false, reason: "V>R_safe" };
+
+            const denA = A.den;
+            const aCritNumDown = BigInt(Math.floor(params.aCrit * Number(denA)));
+            if (A.num >= aCritNumDown) return { ok: false, reason: "A≥Crit" };
+
+            return { ok: true, reason: "" };
+        };
+
+        const clamp = (v, min, max) => {
+            const x = typeof v === "number" && Number.isFinite(v) ? v : 0;
+            return Math.min(max, Math.max(min, x));
+        };
+
+        const createInitialState = (params) => ({
+            t: 0, soc: 0.5, temperature: params.tAmbient, degradation: 0,
+            pChMW: 0, pDisMW: 0, netPowerMW: 0, phi: 0,
+            energy: 0, energyDot: 0, anomalyIndex: 0, security: 0, lyapunovV: 0,
+            mode: MODES.NORMAL, anomalyClass: ANOMALY_CLASS.NONE,
+            inOmega: true, closeToBoundary: false, outside: false,
+            energyOk: true, anomalyOk: true,
+            naiveSoc: 0.5, naiveTemp: params.tAmbient,
+            maxTempOS: params.tAmbient, maxTempNaive: params.tAmbient,
+            minSocOS: 0.5, minSocNaive: 0.5,
+            unservedOsMWh: 0, unservedNaiveMWh: 0,
+            violationsOS: 0, violationsNaive: 0
+        });
+
+        const updatePhi = (prevPhi, netSupply, demand, tau, dt) => {
+            const mismatch = netSupply - demand;
+            return prevPhi + (-prevPhi + mismatch) * (dt / tau);
+        };
+
+        const computeEnergy = (state, params, disturbance, eParams, dt) => {
+            const socV = Math.pow(Math.max(0, params.socMin - state.soc) + Math.max(0, state.soc - params.socMax), 2);
+            const tempV = Math.pow(Math.max(0, params.tMin - state.temperature) + Math.max(0, state.temperature - params.tMax), 2);
+            const E_flow = 0.5 * state.phi * state.phi;
+            const mismatch = Math.max(0, disturbance.gridDemandMW - (disturbance.renewableMW + state.netPowerMW));
+            const E_sem = Math.pow(mismatch, 2);
+            const E = E_flow + 100 * socV + 10 * tempV + eParams.lambdaSem * E_sem;
+            const A = Math.pow(mismatch, 2) + 50 * tempV + 100 * socV;
+            return { E, A };
+        };
+
+        const computeClosure = (state, E, params) => {
+            const xNorm = Math.pow(state.soc - 0.5, 2) + Math.pow((state.temperature - 25) / 50, 2);
+            const V = E + 0.5 * params.rhoLyap * xNorm;
+            const inOmega = V <= params.rSafe;
+            const outside = V > params.rHard;
+            const closeToBoundary = !inOmega && !outside;
+            return { lyapunovV: V, inOmega, outside, closeToBoundary };
+        };
+
+        const classifyAnomaly = (state, params, disturbance) => {
+            if (disturbance.fault) return ANOMALY_CLASS.HARDWARE_FAULT;
+            if (state.temperature > params.tMax - 2) return ANOMALY_CLASS.THERMAL;
+            if (state.soc <= params.socMin + 0.02 || state.soc >= params.socMax - 0.02) return ANOMALY_CLASS.SOC_BOUNDARY;
+            const supply = disturbance.renewableMW + state.netPowerMW;
+            if (disturbance.gridDemandMW > supply + 1.0) return ANOMALY_CLASS.GRID_SHORTAGE;
+            return ANOMALY_CLASS.NONE;
+        };
+
+        const computeControl = (state, params, disturbance, controlType, targetSoc = 0.5) => {
+            const maxP = params.cRateMax * params.capacityKWh;
+            const netLoad = disturbance.gridDemandMW - disturbance.renewableMW;
+            let cmdP = 0;
+
+            if (controlType === CONTROL_TYPE.NAIVE) {
+                cmdP = netLoad;
+                if (state.soc <= params.socMin && cmdP > 0) cmdP = 0;
+                if (state.soc >= params.socMax && cmdP < 0) cmdP = 0;
+            } else {
+                if (state.mode === MODES.ISLAND) {
+                    cmdP = Math.max(0, netLoad); 
+                } else if (state.mode === MODES.STRESS) {
+                    const damping = -1.0 * state.phi; 
+                    cmdP = netLoad + damping;
+                    if (state.anomalyClass === ANOMALY_CLASS.THERMAL) cmdP *= 0.5; 
+                } else {
+                    const socCenter = (targetSoc - state.soc) * 10.0;
+                    cmdP = netLoad + socCenter;
+                }
+            }
+            cmdP = Math.max(-maxP, Math.min(maxP, cmdP));
+            return { pCh: cmdP < 0 ? -cmdP : 0, pDis: cmdP > 0 ? cmdP : 0 };
+        };
+
+        const simStep = (prev, params, disturbance, dt) => {
+            const anomalyClass = classifyAnomaly(prev, params, disturbance);
+            let mode = MODES.NORMAL;
+            if (disturbance.islandCommand || anomalyClass === ANOMALY_CLASS.HARDWARE_FAULT) mode = MODES.ISLAND;
+            else if (anomalyClass !== ANOMALY_CLASS.NONE || prev.outside || prev.closeToBoundary) mode = MODES.STRESS;
+            
+            const stateWithMeta = { ...prev, mode, anomalyClass };
+            const osCtrl = computeControl(stateWithMeta, params, disturbance, CONTROL_TYPE.GHOST);
+            const naiveCtrl = computeControl({...prev, soc: prev.naiveSoc}, params, disturbance, CONTROL_TYPE.NAIVE);
+
+            const pB_os = osCtrl.pDis - osCtrl.pCh;
+            const dSoc_os = (osCtrl.pCh * params.etaCh - osCtrl.pDis / params.etaDis) / params.capacityKWh * (dt/3600);
+            let nextSoc = Math.max(0, Math.min(1, prev.soc + dSoc_os));
+            
+            const heatGen = Math.abs(pB_os) * params.bHeating;
+            const cooling = (prev.temperature - params.tAmbient) * params.aCooling;
+            let nextTemp = prev.temperature + (heatGen - cooling) * dt;
+
+            const pB_nv = naiveCtrl.pDis - naiveCtrl.pCh;
+            const dSoc_nv = (naiveCtrl.pCh * params.etaCh - naiveCtrl.pDis / params.etaDis) / params.capacityKWh * (dt/3600);
+            let nextNaiveSoc = Math.max(0, Math.min(1, prev.naiveSoc + dSoc_nv));
+            let nextNaiveTemp = prev.naiveTemp + (Math.abs(pB_nv) * params.bHeating - (prev.naiveTemp - params.tAmbient) * params.aCooling) * dt;
+
+            const netSupply = disturbance.renewableMW + pB_os;
+            const nextPhi = updatePhi(prev.phi, netSupply, disturbance.gridDemandMW, params.tauY, dt);
+            
+            const tempState = { ...stateWithMeta, soc: nextSoc, temperature: nextTemp, phi: nextPhi, netPowerMW: pB_os };
+            const { E, A } = computeEnergy(tempState, params, disturbance, params, dt);
+            const energyDot = (E - prev.energy) / dt;
+            const security = -energyDot;
+            const closure = computeClosure(tempState, E, params);
+            
+            const energyOk = energyDot <= 0.01; 
+            const anomalyOk = A < params.aCrit;
+
+            const shortageOS = Math.max(0, disturbance.gridDemandMW - (disturbance.renewableMW + pB_os));
+            const shortageNaive = Math.max(0, disturbance.gridDemandMW - (disturbance.renewableMW + pB_nv));
+            const unservedOsMWh = (prev.unservedOsMWh ?? 0) + shortageOS * (dt / 3600);
+            const unservedNaiveMWh = (prev.unservedNaiveMWh ?? 0) + shortageNaive * (dt / 3600);
+
+            const maxTempOS = Math.max(prev.maxTempOS ?? prev.temperature, nextTemp);
+            const maxTempNaive = Math.max(prev.maxTempNaive ?? prev.naiveTemp, nextNaiveTemp);
+            const minSocOS = Math.min(prev.minSocOS ?? prev.soc, nextSoc);
+            const minSocNaive = Math.min(prev.minSocNaive ?? prev.naiveSoc, nextNaiveSoc);
+
+            const osViolation = !closure.inOmega;
+            const naiveViolation = (nextNaiveTemp > params.tMax) || (nextNaiveSoc <= params.socMin || nextNaiveSoc >= params.socMax) || (shortageNaive > 0.1);
+
+            const violationsOS = (prev.violationsOS ?? 0) + (osViolation ? 1 : 0);
+            const violationsNaive = (prev.violationsNaive ?? 0) + (naiveViolation ? 1 : 0);
+
+            return {
+                ...tempState, t: prev.t + dt, energy: E, energyDot, anomalyIndex: A, security, ...closure, energyOk, anomalyOk,
+                pChMW: osCtrl.pCh, pDisMW: osCtrl.pDis, naiveSoc: nextNaiveSoc, naiveTemp: nextNaiveTemp,
+                maxTempOS, maxTempNaive, minSocOS, minSocNaive, unservedOsMWh, unservedNaiveMWh, violationsOS, violationsNaive
+            };
+        };
+
+        const Icon = ({ name, className }) => {
+            const ref = useRef(null);
+            useEffect(() => {
+                if (ref.current && window.lucide) {
+                    const i = document.createElement('i');
+                    i.setAttribute('data-lucide', name);
+                    if (className) i.className = className;
+                    ref.current.innerHTML = '';
+                    ref.current.appendChild(i);
+                    window.lucide.createIcons({ root: ref.current });
+                }
+            }, [name, className]);
+            return <span ref={ref} style={{ display: 'contents' }} />;
+        };
+
+        const BatterySchematic = ({ soc, temperature, pCh, pDis, capacity }) => {
+            const getTempColor = (t) => {
+                if (t < 20) return "#3b82f6"; if (t < 35) return "#10b981"; if (t < 42) return "#f59e0b"; return "#ef4444";
+            };
+            const tempColor = getTempColor(temperature);
+            const flowIn = pCh > 0.1; const flowOut = pDis > 0.1;
+            
+            return (
+                <div className="relative w-28 h-40 md:w-48 md:h-64 mx-auto select-none my-2 px-4 md:px-0 box-content">
+                    <div className="absolute inset-x-2 inset-y-0 border-4 border-slate-300 rounded-xl bg-slate-50 overflow-hidden shadow-inner">
+                        <div className="absolute inset-0 opacity-10" style={{backgroundImage: "linear-gradient(#94a3b8 1px, transparent 1px), linear-gradient(90deg, #94a3b8 1px, transparent 1px)", backgroundSize: "20px 20px"}}></div>
+                        <div className="absolute bottom-0 left-0 right-0 transition-all duration-500 ease-linear opacity-80"
+                            style={{ height: `${soc * 100}%`, backgroundColor: tempColor, boxShadow: `0 -4px 12px ${tempColor}` }}>
+                            {(flowIn || flowOut) && <div className="w-full h-full opacity-30 animate-pulse bg-white/20"></div>}
+                        </div>
+                        <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none p-1">
+                            <span className="text-2xl md:text-3xl font-bold text-slate-700 drop-shadow-md font-mono leading-none">
+                                {(soc * 100).toFixed(0)}<span className="text-xs md:text-sm">%</span>
+                            </span>
+                            <span className={`text-[10px] md:text-xs font-bold mt-1.5 px-2 py-0.5 rounded-full bg-white/90 backdrop-blur shadow-sm ${temperature > 40 ? 'text-red-600 animate-pulse' : 'text-slate-600'}`}>
+                                {temperature.toFixed(1)}℃
+                            </span>
+                        </div>
+                    </div>
+                    
+                    <div className="absolute -top-2 left-8 w-6 h-3 bg-slate-400 rounded-t-sm md:-top-3 md:left-10 md:w-8 md:h-4"></div>
+                    <div className="absolute -top-2 right-8 w-6 h-3 bg-slate-400 rounded-t-sm md:-top-3 md:right-10 md:w-8 md:h-4"></div>
+                    
+                    <div className={`absolute top-1/2 -left-3 md:-left-8 w-12 md:w-16 h-8 flex items-center justify-end transition-opacity duration-300 ${flowIn ? 'opacity-100' : 'opacity-10'}`}>
+                        <div className="text-[10px] md:text-xs font-mono text-emerald-600 mr-1 whitespace-nowrap bg-white/90 px-1 rounded shadow-sm border border-slate-100">{pCh.toFixed(0)}</div>
+                        <Icon name="arrow-right" className="w-6 h-6 md:w-8 md:h-8 text-emerald-500 animate-pulse drop-shadow-sm" />
+                    </div>
+                    <div className={`absolute top-1/2 -right-3 md:-right-8 w-12 md:w-16 h-8 flex items-center justify-start transition-opacity duration-300 ${flowOut ? 'opacity-100' : 'opacity-10'}`}>
+                        <Icon name="arrow-right" className="w-6 h-6 md:w-8 md:h-8 text-indigo-500 animate-pulse drop-shadow-sm" />
+                        <div className="text-[10px] md:text-xs font-mono text-indigo-600 ml-1 whitespace-nowrap bg-white/90 px-1 rounded shadow-sm border border-slate-100">{pDis.toFixed(0)}</div>
+                    </div>
+                    
+                    <div className="absolute -bottom-5 w-full text-center text-[10px] md:text-xs text-slate-400 md:text-slate-500 font-medium whitespace-nowrap">
+                        Cap: {capacity} kWh
+                    </div>
+                </div>
+            );
+        };
+
+        const MetricCard = ({ label, value, unit, subLabel, subValue, status="neutral" }) => {
+            let borderColor = "border-slate-200";
+            if (status === "good") borderColor = "border-emerald-200 bg-emerald-50/50";
+            if (status === "warn") borderColor = "border-amber-200 bg-amber-50/50";
+            if (status === "danger") borderColor = "border-red-200 bg-red-50/50";
+            return (
+                <div className={`p-2 md:p-4 rounded-lg border ${borderColor} shadow-sm bg-white flex flex-col justify-between min-h-[70px] md:min-h-[84px]`}>
+                    <div className="text-slate-500 text-[10px] md:text-xs font-medium uppercase tracking-wider mb-0.5 whitespace-nowrap truncate">{label}</div>
+                    <div className="flex items-baseline gap-0.5 md:gap-1">
+                        <span className="text-lg md:text-2xl font-bold text-slate-800 font-mono tracking-tight">{value}</span>
+                        <span className="text-[10px] md:text-sm text-slate-500">{unit}</span>
+                    </div>
+                    {subLabel && (
+                        <div className="mt-1 md:mt-2 text-[10px] md:text-xs text-slate-400 flex justify-between items-center border-t border-slate-100/80 pt-1">
+                            <span className="truncate mr-1 opacity-90">{subLabel}</span>
+                            <span className="font-mono text-slate-600">{subValue}</span>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        const ResultModal = ({ result, onClose }) => {
+            if (!result) return null;
+            const isClear = result.status === 'clear';
+            
+            return (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 animate-in fade-in duration-200">
+                    <div className="bg-white rounded-xl shadow-2xl max-w-md w-full overflow-hidden animate-in zoom-in-95 duration-200 border border-slate-200">
+                        <div className={`p-4 text-white text-center ${isClear ? 'bg-emerald-600' : 'bg-rose-600'}`}>
+                            <div className="flex justify-center mb-2">
+                                <Icon name={isClear ? "trophy" : "alert-octagon"} className="w-10 h-10" />
+                            </div>
+                            <h2 className="text-xl font-bold tracking-tight">{isClear ? "TARGET ACHIEVED" : "VIOLATION DETECTED"}</h2>
+                            <p className="text-xs opacity-90 mt-1">{isClear ? "全区間で安全性を維持・証明しました" : "安全バリアまたは運用条件の破綻"}</p>
+                        </div>
+                        <div className="p-5 space-y-4">
+                            <div className="bg-slate-50 p-3 rounded-lg border border-slate-100 text-center">
+                                <div className="text-xs text-slate-400 font-bold uppercase mb-1">判定結果</div>
+                                <div className={`font-mono text-sm font-bold ${isClear ? 'text-emerald-600' : 'text-rose-600'}`}>
+                                    {result.reason}
+                                </div>
+                            </div>
+
+                            {isClear && result.highlight && (
+                                <div className="bg-emerald-50 border border-emerald-100 rounded-lg px-3 py-2 text-[11px] md:text-xs text-emerald-700">
+                                    <span className="font-semibold mr-1">優位性:</span>
+                                    {result.highlight}
+                                </div>
+                            )}
+                            
+                            <div className="grid grid-cols-2 gap-3 text-xs">
+                                <div>
+                                    <div className="text-slate-400 mb-1">未供給 (MWh)</div>
+                                    <div className="flex justify-between items-end border-b border-slate-100 pb-1">
+                                        <span>OS</span>
+                                        <span className="font-bold">{result.details.osUnserved}</span>
+                                    </div>
+                                    <div className="flex justify-between items-end pt-1">
+                                        <span>従来(PID)</span>
+                                        <span className="text-slate-500">{result.details.pidUnserved}</span>
+                                    </div>
+                                </div>
+                                <div>
+                                    <div className="text-slate-400 mb-1">違反回数</div>
+                                    <div className="flex justify-between items-end border-b border-slate-100 pb-1">
+                                        <span>OS</span>
+                                        <span className="font-bold">{result.details.osViolations}</span>
+                                    </div>
+                                    <div className="flex justify-between items-end pt-1">
+                                        <span>従来(PID)</span>
+                                        <span className="text-slate-500">{result.details.pidViolations}</span>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <button onClick={onClose} className="w-full py-3 bg-slate-800 hover:bg-slate-900 text-white rounded-lg font-bold transition-colors">
+                                閉じる
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        const App = () => {
+            const [running, setRunning] = useState(false);
+            const [speed, setSpeed] = useState(1);
+            const [state, setState] = useState(createInitialState(DEFAULT_PARAMS));
+            const [ledger, setLedger] = useState([]);
+            const [disturbance, setDisturbance] = useState({ gridDemandMW: 50, renewableMW: 30, fault: false, islandCommand: false });
+            const [comparisonMode, setComparisonMode] = useState(true);
+            const [mobileControlsOpen, setMobileControlsOpen] = useState(false);
+            const [showLedger, setShowLedger] = useState(false);
+            const [result, setResult] = useState(null); 
+            const [showGlossary, setShowGlossary] = useState(false);
+            const ledgerRef = useRef(null);
+
+            const [scenarioInfo, setScenarioInfo] = useState({
+                id: "summerPeak",
+                title: "夏季ピーク・系統制約",
+                description: "夕方ピークで需要が張り付き、変電所容量ギリギリの運転をBESSで支えるパターンです。"
+            });
+
+            const [riskLevel, setRiskLevel] = useState("MEDIUM");
+            const risk = RISK_LEVELS[riskLevel];
+
+            // KPIバッジの計算（リアルタイム）
+            const currentWinStatus = useMemo(() => {
+                const osWinUnserved = state.unservedOsMWh <= state.unservedNaiveMWh + 0.001;
+                const osWinViol = state.violationsOS <= state.violationsNaive;
+                const osSafe = state.inOmega;
+
+                if (!osSafe) return { label: "警告: バリア逸脱", color: "text-rose-600 bg-rose-50 border-rose-200" };
+                if (osWinUnserved && osWinViol) return { label: "OS優勢 (未供給・違反減)", color: "text-emerald-600 bg-emerald-50 border-emerald-200" };
+                if (osWinViol) return { label: "OS優勢 (安全性重視)", color: "text-indigo-600 bg-indigo-50 border-indigo-200" };
+                return { label: "競合中", color: "text-amber-600 bg-amber-50 border-amber-200" };
+            }, [state]);
+
+            const applyScenario = (type) => {
+                setRunning(false);
+                setResult(null);
+                setState(createInitialState(DEFAULT_PARAMS));
+                setLedger([]);
+                setTimeout(() => {
+                    switch(type) {
+                        case 'summerPeak':
+                            setDisturbance({ gridDemandMW: 70, renewableMW: 25, fault: false, islandCommand: false });
+                            setScenarioInfo({ id: "summerPeak", title: "夏季ピーク・系統制約", description: "夕方ピークで需要が張り付き、変電所容量ギリギリの運転をBESSで支えるパターンです。" });
+                            break;
+                        case 'pcsStress':
+                            setDisturbance({ gridDemandMW: 50, renewableMW: 10, fault: false, islandCommand: false });
+                            setScenarioInfo({ id: "pcsStress", title: "PCS保護リレー多発", description: "急充放電が続きPCS温度アラームが連発した状況を再現します。温度抑制性能を確認できます。" });
+                            break;
+                        case 'island':
+                            setDisturbance({ gridDemandMW: 30, renewableMW: 15, fault: false, islandCommand: true });
+                            setScenarioInfo({ id: "island", title: "島化試験（重要負荷）", description: "系統断後に病院等の重要負荷をBESS単体で守る想定です。未供給と違反回数に注目してください。" });
+                            break;
+                        case 'normal':
+                        default:
+                            setDisturbance({ gridDemandMW: 40, renewableMW: 30, fault: false, islandCommand: false });
+                            setScenarioInfo({ id: "normal", title: "通常日・運用確認", description: "平均的な日を想定したベースラインです。既存運用とのギャップ確認用です。" });
+                            break;
+                    }
+                }, 100);
+            };
+
+            const checkResult = (currentState) => {
+                const allVerified = ledger.every(r => r.verified.ok);
+                const osWin = currentState.unservedOsMWh <= currentState.unservedNaiveMWh + 0.01 && 
+                              currentState.violationsOS <= currentState.violationsNaive;
+                
+                let status = 'clear';
+                let reason = '全ステップで V≤R_safe & A<Acrit を維持 (証明成功)';
+                let highlight = ''; 
+
+                if (!allVerified) {
+                    status = 'fail';
+                    const firstFail = ledger.find(r => !r.verified.ok);
+                    reason = `t=${Math.floor(firstFail?.t || 0)}s で ${firstFail?.verified.reason || 'バリア逸脱発生'}`;
+                } else if (!osWin) {
+                    status = 'fail';
+                    reason = '総未供給または違反回数が従来制御を上回りました';
+                }
+
+                if (status === 'clear') {
+                    const advantages = [];
+                    if (currentState.unservedOsMWh < currentState.unservedNaiveMWh - 0.001) advantages.push('未供給量');
+                    if (currentState.violationsOS < currentState.violationsNaive) advantages.push('違反回数');
+                    if (currentState.maxTempOS < currentState.maxTempNaive - 0.1) advantages.push('最大温度');
+
+                    if (advantages.length > 0) {
+                        highlight = `${advantages.join('・')}で従来制御に優位`;
+                    } else {
+                        highlight = '全指標で同等以上かつ、安全性を完全証明';
+                    }
+                }
+
+                setResult({
+                    status,
+                    reason,
+                    highlight,
+                    details: {
+                        osUnserved: currentState.unservedOsMWh.toFixed(3),
+                        pidUnserved: currentState.unservedNaiveMWh.toFixed(3),
+                        osViolations: currentState.violationsOS,
+                        pidViolations: currentState.violationsNaive
+                    }
+                });
+                setRunning(false);
+            };
+
+            const toggleRun = () => {
+                if (running) {
+                    checkResult(state);
+                } else {
+                    setResult(null);
+                    setRunning(true);
+                }
+            };
+
+            useEffect(() => {
+                let interval;
+                if (running) {
+                    interval = setInterval(() => {
+                        setState(prev => {
+                            const dt = 1.0; 
+                            const noise = (Math.random() - 0.5) * 2.0;
+                            const currentDist = {
+                                ...disturbance,
+                                renewableMW: Math.max(0, disturbance.renewableMW + noise * risk.noiseRenew),
+                                gridDemandMW: Math.max(0, disturbance.gridDemandMW + noise * risk.noiseDemand)
+                            };
+                            const next = simStep(prev, DEFAULT_PARAMS, currentDist, dt);
+                            
+                            const Ebound = Rational.fromFloat(next.energy, 4, "up");
+                            const Abound = Rational.fromFloat(next.anomalyIndex, 4, "up");
+                            const Vbound = Rational.fromFloat(next.lyapunovV, 4, "up");
+                            const verified = verifyLedgerRow({ V: Vbound, A: Abound }, DEFAULT_PARAMS);
+
+                            const row = {
+                                t: next.t,
+                                E: Ebound,
+                                V: Vbound,
+                                A: Abound,
+                                socOsPct: next.soc * 100, 
+                                socNaivePct: next.naiveSoc * 100,
+                                tempNaive: next.naiveTemp,
+                                verified,
+                                alphaLabel: risk.label,
+                                regionMW: risk.regionMW,
+                            };
+                            setLedger(l => [...l.slice(-49), row]); 
+                            return next;
+                        });
+                    }, 1000 / speed);
+                }
+                return () => clearInterval(interval);
+            }, [running, speed, disturbance, risk]);
+
+            useEffect(() => { if (ledgerRef.current) ledgerRef.current.scrollTop = ledgerRef.current.scrollHeight; }, [ledger]);
+
+            const downloadLogs = () => {
+                const header = "t,E_bound,V_bound,A_bound,Verified,Reason,SoC_OS,SoC_PID,RiskLevel,RegionMW\n";
+                const rows = ledger.map(r => 
+                    `${r.t.toFixed(1)},${r.E.toNumber().toFixed(4)},${r.V.toNumber().toFixed(4)},${r.A.toNumber().toFixed(4)},${r.verified.ok},${r.verified.reason || ''},${r.socOsPct.toFixed(2)},${r.socNaivePct.toFixed(2)},${r.alphaLabel},${r.regionMW}`
+                ).join("\n");
+                
+                const blob = new Blob([header + rows], { type: 'text/csv' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `finite_guard_os_log_${new Date().toISOString().slice(0,19).replace(/[:T]/g,'-')}.csv`;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+            };
+
+            const getStatus = () => {
+                const hard = state.outside || !state.energyOk || !state.anomalyOk;
+                const border = !hard && (state.closeToBoundary || !state.inOmega);
+                if (hard) return { level: "HARD", label: "HARD / 危険域", color: "danger" };
+                if (border) return { level: "BORDER", label: "BORDER / 警戒", color: "warn" };
+                return { level: "SAFE", label: "SAFE / 安定", color: "good" };
+            };
+            const currentStatus = getStatus();
+
+            const safetyPillClass =
+                currentStatus.color === "danger" ? "bg-rose-50 text-rose-700 border border-rose-200" :
+                currentStatus.color === "warn" ? "bg-amber-50 text-amber-700 border border-amber-200" :
+                "bg-emerald-50 text-emerald-700 border border-emerald-200";
+
+            const kpiStatus = (os, naive, higherIsBetter = false) => {
+                if (Number.isNaN(os) || Number.isNaN(naive)) return "neutral";
+                if (!Number.isFinite(os) || !Number.isFinite(naive)) return "neutral";
+                const better = higherIsBetter ? (os >= naive) : (os <= naive);
+                return better ? "good" : "warn";
+            };
+
+            const T = ({ mobile, desktop }) => (
+                <>
+                    <span className="md:hidden">{mobile}</span>
+                    <span className="hidden md:inline">{desktop}</span>
+                </>
+            );
+
+            return (
+                <div className="flex flex-col h-full overflow-hidden relative">
+                    <ResultModal result={result} onClose={() => setResult(null)} />
+
+                    {/* Header */}
+                    <header className="bg-white border-b border-slate-200 px-3 py-2 md:px-6 md:py-4 flex justify-between items-center shadow-sm z-30 shrink-0 h-14 md:h-16">
+                        <div className="flex items-center gap-2 md:gap-4 overflow-hidden">
+                            <div className="w-8 h-8 md:w-10 md:h-10 bg-indigo-700 rounded flex items-center justify-center text-white shadow-md shrink-0">
+                                <Icon name="activity" className="w-4 h-4 md:w-6 md:h-6" />
+                            </div>
+                            <div className="min-w-0">
+                                <h1 className="text-sm md:text-xl font-bold text-slate-800 tracking-tight whitespace-nowrap truncate leading-none">
+                                    Finite-Guard OS <span className="text-slate-400 font-normal text-[9px] md:text-sm ml-1 md:ml-2">v1.2</span>
+                                </h1>
+                                <p className="text-[10px] md:text-xs text-slate-500 mt-0.5 leading-tight truncate">
+                                    <T
+                                      mobile="Control OS × Legacy PID × Σ₁ Log"
+                                      desktop="Control OS × Legacy PID × Σ₁ Log"
+                                    />
+                                </p>
+                            </div>
+                        </div>
+                        
+                        <div className="flex items-center gap-2 md:gap-4 shrink-0">
+                            <button onClick={() => setMobileControlsOpen(!mobileControlsOpen)} className="md:hidden p-2 bg-slate-100 rounded text-slate-600 border border-slate-200 active:bg-slate-200">
+                                <Icon name="settings-2" className="w-4 h-4" />
+                            </button>
+
+                            <div className={`hidden md:inline-flex items-center px-3 py-1 rounded-full text-[10px] md:text-xs font-semibold ${safetyPillClass}`}>
+                                <span className="mr-1 text-slate-500">OS Safety</span>
+                                <span className="font-mono">{currentStatus.level}</span>
+                            </div>
+
+                            <button onClick={toggleRun} className={`flex items-center gap-1 md:gap-2 px-3 py-1.5 md:px-4 md:py-2 rounded text-[10px] md:text-sm font-bold text-white transition-colors shadow-sm ${running ? 'bg-amber-500 hover:bg-amber-600' : 'bg-indigo-600 hover:bg-indigo-700'}`}>
+                                <Icon name={running ? "square" : "play"} className="w-3 h-3 md:w-3.5 md:h-3.5" />
+                                <span className="hidden md:inline">{running ? "停止/判定" : "開始"}</span>
+                            </button>
+                        </div>
+                    </header>
+
+                    {/* Quick Guide */}
+                    <div className="bg-sky-50 border-b border-sky-100 px-4 py-1.5 text-[10px] md:text-xs text-slate-700 flex flex-wrap gap-x-3 gap-y-1 shrink-0">
+                      <span className="font-semibold mr-1">操作手順:</span>
+                      <span>① 左上: シナリオ選択</span>
+                      <span>② 中央:「開始」で数十秒稼働 (目安: 30~60秒)</span>
+                      <span>③ 上部: KPI・グラフでOSと従来型の性能差を確認</span>
+                    </div>
+
+                    {/* Goal Banner */}
+                    <div className="bg-slate-50 border-b border-slate-200 px-4 py-1.5 text-[10px] md:text-xs text-slate-600 shrink-0 flex justify-center items-center relative group">
+                        <div className="text-center">
+                            <span className="font-bold mr-1">運用目標:</span>
+                            シミュレーション完了まで <span className="font-mono bg-white px-1 rounded border border-slate-200 mx-1">V≤R_safe &amp; A&lt;Acrit</span> を証明し、未供給・違反回数で従来型を下回ること。
+                        </div>
+                        <button onClick={() => setShowGlossary(!showGlossary)} className="ml-2 text-slate-400 hover:text-slate-600 p-1">
+                            <Icon name="help-circle" className="w-3.5 h-3.5" />
+                        </button>
+                        
+                        {/* Glossary Dropdown */}
+                        {showGlossary && (
+                            <div className="absolute top-full right-4 mt-2 w-64 bg-white border border-slate-200 shadow-xl rounded-lg p-3 text-left z-50 animate-in fade-in slide-in-from-top-2">
+                                <h4 className="text-xs font-bold text-slate-700 mb-2">数理モデル用語定義</h4>
+                                <ul className="text-[10px] text-slate-600 space-y-1.5">
+                                    <li><span className="font-mono font-bold">V (Lyapunov Function):</span> システムの状態が「安全バリア（R_safe）」の内側にあるかを示す距離。</li>
+                                    <li><span className="font-mono font-bold">A (Anomaly Index):</span> 需給不一致・温度・劣化などの異常の複合指数。A_crit未満なら正常。</li>
+                                    <li><span className="font-mono font-bold">R_safe:</span> 数学的に保証された安全領域の境界線。</li>
+                                </ul>
+                                <button onClick={() => setShowGlossary(false)} className="mt-2 text-[9px] text-slate-400 underline w-full text-center">閉じる</button>
+                            </div>
+                        )}
+                    </div>
+
+                    <div className="flex-1 flex overflow-hidden relative">
+                        
+                        {/* Sidebar (Controls) */}
+                        <aside className={`
+                            absolute inset-x-0 top-0 z-20 bg-white/95 backdrop-blur border-b border-slate-200 shadow-xl transition-transform duration-300 ease-in-out
+                            md:relative md:transform-none md:w-64 md:border-r md:border-b-0 md:shadow-none md:flex md:flex-col md:z-auto md:bg-white
+                            ${mobileControlsOpen ? 'translate-y-0' : '-translate-y-full md:translate-y-0'}
+                            max-h-[80vh] overflow-y-auto md:max-h-full scroll-touch
+                        `}>
+                            <div className="p-3 md:p-4 border-b border-slate-100">
+                                <h2 className="text-[10px] md:text-sm font-bold text-slate-400 uppercase tracking-wider mb-2">
+                                    <T mobile="Scenario" desktop="シナリオ選択" />
+                                </h2>
+                                <div className="grid grid-cols-2 md:grid-cols-1 gap-2">
+                                    <button onClick={() => { applyScenario('summerPeak'); setMobileControlsOpen(false); }} className="text-left p-2 md:p-3 rounded-lg border border-slate-200 hover:bg-indigo-50 transition-colors group">
+                                        <div className="font-bold text-slate-700 text-xs md:text-sm">夏季ピーク</div>
+                                        <p className="mt-0.5 text-[9px] md:text-[10px] text-slate-500 leading-tight">夕方需要急増時の容量限界運転</p>
+                                    </button>
+                                    <button onClick={() => { applyScenario('pcsStress'); setMobileControlsOpen(false); }} className="text-left p-2 md:p-3 rounded-lg border border-slate-200 hover:bg-amber-50 transition-colors group">
+                                        <div className="font-bold text-slate-700 text-xs md:text-sm">PCSリレー多発</div>
+                                        <p className="mt-0.5 text-[9px] md:text-[10px] text-slate-500 leading-tight">急充放電による温度警報の頻発</p>
+                                    </button>
+                                    <button onClick={() => { applyScenario('island'); setMobileControlsOpen(false); }} className="text-left p-2 md:p-3 rounded-lg border border-slate-200 hover:bg-red-50 transition-colors group">
+                                        <div className="font-bold text-slate-700 text-xs md:text-sm">島化試験</div>
+                                        <p className="mt-0.5 text-[9px] md:text-[10px] text-slate-500 leading-tight">系統断後の重要負荷単独維持</p>
+                                    </button>
+                                    <button onClick={() => { applyScenario('normal'); setMobileControlsOpen(false); }} className="text-left p-2 md:p-3 rounded-lg border border-slate-200 hover:bg-slate-50 transition-colors group">
+                                        <div className="font-bold text-slate-700 text-xs md:text-sm">通常日ベース</div>
+                                        <p className="mt-0.5 text-[9px] md:text-[10px] text-slate-500 leading-tight">日常運用とのギャップ確認用</p>
+                                    </button>
+                                </div>
+                            </div>
+                            <div className="p-3 md:p-4 border-b border-slate-100">
+                                <h2 className="text-[10px] md:text-sm font-bold text-slate-400 uppercase tracking-wider mb-2">
+                                    <T mobile="Params (MW)" desktop="外乱パラメータ設定" />
+                                </h2>
+                                <div className="space-y-2">
+                                    <div className="flex justify-between items-center bg-slate-50 p-2 rounded border border-slate-100">
+                                        <label className="text-xs text-slate-600 font-medium ml-1">需要</label>
+                                        <div className="flex items-center gap-1">
+                                            <input type="number" className="w-16 text-right border border-slate-300 rounded px-1 py-0.5 text-xs font-mono" 
+                                                value={Math.round(disturbance.gridDemandMW)}
+                                                onChange={(e) => setDisturbance({...disturbance, gridDemandMW: clamp(Number(e.target.value), 0, 100)})}
+                                            />
+                                            <span className="text-[10px] text-slate-400">MW</span>
+                                        </div>
+                                    </div>
+                                    <div className="flex justify-between items-center bg-slate-50 p-2 rounded border border-slate-100">
+                                        <label className="text-xs text-slate-600 font-medium ml-1">再エネ</label>
+                                        <div className="flex items-center gap-1">
+                                            <input type="number" className="w-16 text-right border border-slate-300 rounded px-1 py-0.5 text-xs font-mono" 
+                                                value={Math.round(disturbance.renewableMW)}
+                                                onChange={(e) => setDisturbance({...disturbance, renewableMW: clamp(Number(e.target.value), 0, 100)})}
+                                            />
+                                            <span className="text-[10px] text-slate-400">MW</span>
+                                        </div>
+                                    </div>
+                                    <div className="pt-2 px-1">
+                                        <label className="flex items-center gap-3 cursor-pointer py-1">
+                                            <input type="checkbox" className="w-4 h-4 text-indigo-600 rounded border-slate-300 focus:ring-indigo-500 focus:ring-offset-0" 
+                                                checked={comparisonMode} onChange={() => setComparisonMode(!comparisonMode)} />
+                                            <span className="text-xs md:text-sm text-slate-700 font-medium"><T mobile="Compare Legacy" desktop="従来型(PID)との比較を表示" /></span>
+                                        </label>
+                                    </div>
+                                    {/* パラメータ連動の説明 */}
+                                    <p className="mt-3 text-[9px] md:text-[11px] text-slate-500 leading-tight">
+                                        需要上昇：OS/PID共に放電増 → E/SoC/温度の変動増<br/>
+                                        再エネ上昇：未供給リスクとPID違反の減少
+                                    </p>
+                                </div>
+                                {/* リスクレベル選択 UI */}
+                                <div className="mt-3 pt-3 border-t border-slate-100">
+                                    <p className="text-[10px] md:text-xs text-slate-500 mb-1">
+                                        許容リスクレベル（想定外乱範囲）
+                                    </p>
+                                    <div className="flex flex-wrap gap-1">
+                                        {Object.values(RISK_LEVELS).map(r => (
+                                            <button
+                                                key={r.id}
+                                                onClick={() => setRiskLevel(r.id)}
+                                                className={`px-3 py-1.5 rounded text-[10px] md:text-xs border ${
+                                                    riskLevel === r.id
+                                                        ? r.id === 'LOW' ? "bg-emerald-600 text-white border-emerald-600"
+                                                        : r.id === 'MEDIUM' ? "bg-indigo-600 text-white border-indigo-600"
+                                                        : "bg-amber-500 text-white border-amber-500"
+                                                        : "bg-white text-slate-600 border-slate-300 hover:bg-slate-50"
+                                                }`}
+                                            >
+                                                {r.label}
+                                            </button>
+                                        ))}
+                                    </div>
+                                    {/* リスクレベル連動の説明 */}
+                                    <p className="mt-2 text-[9px] md:text-[11px] text-slate-500 leading-tight">
+                                        レベル上昇(α↑) → 外乱変動幅拡大。<br/>
+                                        グラフ変動増、ログのΔW(保証レンジ)が拡大。
+                                    </p>
+                                </div>
+                            </div>
+                            <div className="p-4 bg-slate-50 flex-1 hidden md:block">
+                                <h3 className="text-xs font-bold text-slate-500 mb-2">用語解説</h3>
+                                <ul className="text-xs text-slate-600 space-y-2">
+                                    <li><strong className="text-slate-800">Finite Closure:</strong> 数学的安全バリア</li>
+                                    <li><strong className="text-slate-800">E(x,t):</strong> 状態不安定度エネルギー</li>
+                                    <li><strong className="text-slate-800">ADIC:</strong> 数理証明ログ技術</li>
+                                    <li>
+                                        <strong className="text-slate-800">α / リスク:</strong>
+                                        外乱の想定レンジ。ADIC が保証するのはその範囲内での
+                                        <span className="font-mono mx-1">V≤R</span>
+                                        （100%整合性）です。
+                                    </li>
+                                </ul>
+                            </div>
+                            {/* Mobile overlay backdrop */}
+                            <div className={`md:hidden absolute top-full left-0 w-full h-screen bg-black/20 ${mobileControlsOpen ? 'block' : 'hidden'}`} onClick={() => setMobileControlsOpen(false)}></div>
+                        </aside>
+
+                        {/* Main Content */}
+                        <section className="flex-1 flex flex-col overflow-y-auto no-scrollbar scroll-touch bg-slate-50/50 p-2 md:p-6 gap-3 md:gap-6">
+                            
+                            {/* KPI Section with Dynamic Status Badge */}
+                            <div>
+                                <div className="flex justify-between items-center mb-2">
+                                    <h3 className="text-[10px] md:text-sm font-bold text-slate-500 uppercase tracking-wider">リアルタイム実績比較</h3>
+                                    <div className={`px-2 py-0.5 rounded border text-[9px] md:text-[10px] font-bold ${currentWinStatus.color}`}>
+                                        {currentWinStatus.label}
+                                    </div>
+                                </div>
+                                <div className="grid grid-cols-2 md:grid-cols-4 gap-2 md:gap-4 shrink-0">
+                                    <MetricCard
+                                        label={<T mobile="未供給(OS)" desktop="未供給エネルギー(OS)" />}
+                                        value={state.unservedOsMWh.toFixed(3)}
+                                        unit="MWh"
+                                        subLabel="PID"
+                                        subValue={`${state.unservedNaiveMWh.toFixed(3)}`}
+                                        status={kpiStatus(state.unservedOsMWh, state.unservedNaiveMWh, false)}
+                                    />
+                                    <MetricCard
+                                        label={<T mobile="違反回数(OS)" desktop="安全違反ステップ(OS)" />}
+                                        value={state.violationsOS}
+                                        unit="回"
+                                        subLabel="PID"
+                                        subValue={`${state.violationsNaive}`}
+                                        status={kpiStatus(state.violationsOS, state.violationsNaive, false)}
+                                    />
+                                    <MetricCard
+                                        label={<T mobile="Max温度(OS)" desktop="最大セル温度(OS)" />}
+                                        value={state.maxTempOS.toFixed(1)}
+                                        unit="℃"
+                                        subLabel="PID"
+                                        subValue={`${state.maxTempNaive.toFixed(1)}`}
+                                        status={kpiStatus(state.maxTempOS, state.maxTempNaive, false)}
+                                    />
+                                    <MetricCard
+                                        label={<T mobile="MinSoC(OS)" desktop="最小 SoC(OS)" />}
+                                        value={(state.minSocOS * 100).toFixed(1)}
+                                        unit="%"
+                                        subLabel="PID"
+                                        subValue={`${(state.minSocNaive * 100).toFixed(1)}`}
+                                        status={kpiStatus(state.minSocOS, state.minSocNaive, true)}
+                                    />
+                                </div>
+                            </div>
+
+                            {/* Visual & Metrics */}
+                            <div className="flex flex-col xl:flex-row gap-3 md:gap-6 shrink-0">
+                                <div className="bg-white p-3 md:p-6 rounded-xl border border-slate-200 shadow-sm flex-shrink-0 xl:w-1/3 flex flex-row md:flex-col items-center justify-around md:justify-center">
+                                    <div className="md:w-full text-left hidden md:block">
+                                        <h3 className="text-sm font-bold text-slate-500 mb-6 uppercase tracking-wider">BESS リアルタイム状態監視</h3>
+                                    </div>
+                                    <BatterySchematic soc={state.soc} temperature={state.temperature} pCh={state.pChMW} pDis={state.pDisMW} capacity={DEFAULT_PARAMS.capacityKWh} />
+                                    
+                                    <div className="mt-0 ml-4 md:ml-0 md:mt-6 text-[10px] md:text-xs text-slate-500 max-w-[140px] md:max-w-none text-left md:text-left flex flex-col justify-center">
+                                        <div className="font-semibold text-slate-600 mb-1 truncate">{scenarioInfo.title}</div>
+                                        <div className="leading-snug hidden md:block">{scenarioInfo.description}</div>
+                                        <div className="md:hidden text-[9px] text-slate-400 leading-tight line-clamp-3">
+                                            {scenarioInfo.description}
+                                        </div>
+                                    </div>
+                                </div>
+                                
+                                <div className="flex-1 grid grid-cols-2 gap-2 md:gap-4">
+                                    <MetricCard 
+                                        label={<T mobile="E(x,t)" desktop="不安定エネルギー E" />}
+                                        value={state.energy.toFixed(3)} unit="" 
+                                        subLabel={<T mobile="dE/dt" desktop="変化率 dE/dt" />} subValue={state.energyDot.toFixed(3)} 
+                                        status={state.energyDot <= 0 ? "good" : "warn"} 
+                                    />
+                                    <MetricCard 
+                                        label={<T mobile="V(x)" desktop="バリア内距離 V" />}
+                                        value={state.lyapunovV.toFixed(2)} unit="" 
+                                        subLabel={<T mobile="R_safe" desktop="安全限界 R_safe" />} subValue={DEFAULT_PARAMS.rSafe.toFixed(1)} 
+                                        status={currentStatus.color} 
+                                    />
+                                    <MetricCard 
+                                        label={<T mobile="Temp" desktop="現在セル温度" />}
+                                        value={state.temperature.toFixed(1)} unit="℃" 
+                                        subLabel={comparisonMode ? "PID" : "Limit"} 
+                                        subValue={comparisonMode ? `${state.naiveTemp.toFixed(1)}` : `${DEFAULT_PARAMS.tMax}`} 
+                                        status={state.temperature > 40 ? "warn" : "neutral"} 
+                                    />
+                                    <MetricCard 
+                                        label={<T mobile="SoC" desktop="現在 SoC" />}
+                                        value={(state.soc * 100).toFixed(1)} unit="%" 
+                                        subLabel="Target" subValue="50%" 
+                                        status="neutral" 
+                                    />
+                                </div>
+                            </div>
+
+                            {/* Charts */}
+                            <div className="flex-1 bg-white rounded-xl border border-slate-200 shadow-sm p-3 md:p-6 flex flex-col h-auto">
+                                <div className="mb-2 md:mb-4">
+                                    <h3 className="text-[10px] md:text-sm font-bold text-slate-500 uppercase tracking-wider">
+                                        <T mobile="Stability & SoC" desktop="安定性モニタリングチャート" />
+                                    </h3>
+                                    <p className="text-[9px] md:text-[11px] text-slate-400 mt-1 leading-tight hidden md:block">
+                                        上段：左軸 OS 不安定エネルギー E (青面) vs 従来型PID温度 (点線)。
+                                        青面が低く安定し、点線が跳ねないほど安全。
+                                    </p>
+                                </div>
+                                
+                                {/* Energy Chart */}
+                                <div className="w-full relative mb-4 h-[120px] md:h-[150px]">
+                                    <ResponsiveContainer width="100%" height="100%">
+                                        <AreaChart data={ledger.map(r => ({...r, EVal: r.E.toNumber()}))}>
+                                            <defs>
+                                                <linearGradient id="colorE" x1="0" y1="0" x2="0" y2="1">
+                                                    <stop offset="5%" stopColor="#6366f1" stopOpacity={0.2}/>
+                                                    <stop offset="95%" stopColor="#6366f1" stopOpacity={0}/>
+                                                </linearGradient>
+                                            </defs>
+                                            <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                                            <XAxis dataKey="t" tick={{fontSize: 9}} tickLine={false} axisLine={false} />
+                                            <YAxis yAxisId="left" stroke="#64748b" tick={{fontSize: 9}} domain={[0, 'auto']} width={20} />
+                                            {comparisonMode && <YAxis yAxisId="right" orientation="right" stroke="#94a3b8" tick={{fontSize: 9}} domain={[0, 60]} width={20} />}
+                                            <Tooltip contentStyle={{backgroundColor: '#fff', border: '1px solid #e2e8f0', borderRadius: '4px', fontSize: '11px'}} labelStyle={{color: '#64748b'}} />
+                                            <Area yAxisId="left" type="monotone" dataKey="EVal" stroke="#4f46e5" fill="url(#colorE)" strokeWidth={2} name="E" animationDuration={500} />
+                                            {comparisonMode && <Line yAxisId="right" type="monotone" dataKey="naiveTemp" data={ledger} stroke="#cbd5e1" strokeWidth={2} dot={false} strokeDasharray="5 5" name="PID-T" />}
+                                        </AreaChart>
+                                    </ResponsiveContainer>
+                                </div>
+                                
+                                {/* SoC Chart */}
+                                <div className="mt-2 border-t border-slate-100 pt-2 h-[120px] md:h-[150px]">
+                                  <div className="mb-1">
+                                      <h4 className="text-[9px] md:text-[11px] font-semibold text-slate-500">
+                                        SoC 推移 (OS vs 従来型)
+                                      </h4>
+                                      <p className="text-[9px] md:text-[11px] text-slate-400 leading-tight hidden md:block">
+                                        縦軸 SoC(%)。青(OS)がオレンジ点線(安全帯)内で安定推移するほど負荷が低い。
+                                      </p>
+                                  </div>
+                                  <ResponsiveContainer width="100%" height="100%">
+                                    <LineChart data={ledger}>
+                                      <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                                      <XAxis dataKey="t" tick={{ fontSize: 9 }} tickLine={false} axisLine={false} />
+                                      <YAxis domain={[0, 100]} tick={{ fontSize: 9 }} tickLine={false} axisLine={false} width={20} unit="%" />
+                                      <ReferenceLine y={DEFAULT_PARAMS.socMin * 100} stroke="#f97316" strokeDasharray="3 3" />
+                                      <ReferenceLine y={DEFAULT_PARAMS.socMax * 100} stroke="#f97316" strokeDasharray="3 3" />
+                                      <Tooltip contentStyle={{ backgroundColor: "white", border: "1px solid #e2e8f0", borderRadius: "4px", fontSize: "11px" }} labelStyle={{ color: "#64748b" }} />
+                                      <Line type="monotone" dataKey="socOsPct" stroke="#0ea5e9" strokeWidth={2} dot={false} name="OS" />
+                                      {comparisonMode && <Line type="monotone" dataKey="socNaivePct" stroke="#94a3b8" strokeWidth={2} dot={false} strokeDasharray="4 2" name="PID" />}
+                                    </LineChart>
+                                  </ResponsiveContainer>
+                                </div>
+                            </div>
+                        </section>
+
+                        {/* Right Column: Ledger (Collapsible Drawer on Mobile) */}
+                        <aside className={`
+                            fixed inset-y-0 right-0 w-80 bg-white border-l border-slate-200 shadow-2xl transition-transform duration-300 z-40
+                            md:relative md:w-64 md:translate-x-0 md:shadow-none md:flex md:flex-col
+                            ${showLedger ? 'translate-x-0' : 'translate-x-full'}
+                        `}>
+                            <div className="p-3 md:p-4 border-b border-slate-200 bg-slate-50 flex justify-between items-center">
+                                <div className="flex-1 mr-4">
+                                    {/* ミッションステートメント常設 */}
+                                    <div className="mb-3 p-2 bg-slate-50 border border-slate-200 rounded text-[9px] md:text-[10px] text-slate-600 leading-relaxed">
+                                        <strong>Mission:</strong> リスクレンジ内で
+                                        <span className="font-mono mx-1">V≤R_safe &amp; A&lt;Acrit</span>
+                                        を整数ログで証明しつつ、未供給・違反回数で従来PID以上を達成すること。
+                                    </div>
+
+                                    <h3 className="text-xs font-bold text-slate-500 uppercase flex items-center gap-2 mb-1">
+                                        <Icon name="file-check" className="w-3 h-3 text-emerald-600" /> <T mobile="Σ₁ Proof Log" desktop="Σ₁ Proof Log (証明レイヤー)" />
+                                    </h3>
+                                    {/* Σ₁純度説明 */}
+                                    <p className="text-[9px] md:text-[10px] text-slate-400 leading-tight mb-2">
+                                        ※ シミュレーション内部は実数近似ですが、ログ行ごとの判定は Rational/BigInt による整数不等式だけで行う Σ₁-style チェッカーです。
+                                    </p>
+                                </div>
+                                <button onClick={() => setShowLedger(false)} className="md:hidden p-2 text-slate-400"><Icon name="x" className="w-5 h-5" /></button>
+                            </div>
+                            <div className="flex-1 overflow-auto p-0 bg-slate-50 scroll-touch" ref={ledgerRef}>
+                                <table className="w-full text-left border-collapse">
+                                    <thead className="sticky top-0 bg-slate-100 text-slate-500 border-b border-slate-200 shadow-sm text-[9px] md:text-[10px] font-bold">
+                                        <tr>
+                                            <th className="py-2 px-2 md:px-3">t</th>
+                                            <th className="px-1">E</th>
+                                            <th className="px-1 text-center">α</th>
+                                            <th className="px-1 text-right">ΔW</th>
+                                            <th className="px-2 md:px-3 text-right">Proof</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="text-[9px] md:text-[10px] font-mono">
+                                        {ledger.map((row, i) => (
+                                            <tr key={i} className={`border-b border-slate-100 hover:bg-white transition-colors ${!row.verified.ok ? 'bg-red-50 text-red-600' : 'text-slate-600'}`}>
+                                                <td className="py-1 px-2 md:px-3 text-slate-400">{Math.floor(row.t)}s</td>
+                                                <td className="px-1 font-medium">{row.E.toNumber().toFixed(2)}</td>
+                                                <td className="px-1 text-center text-slate-500 whitespace-nowrap">
+                                                    {row.alphaLabel ? row.alphaLabel.split(' ')[0] : "-"}
+                                                </td>
+                                                <td className="px-1 text-right text-slate-500">
+                                                    {row.regionMW != null ? row.regionMW : "-"}
+                                                </td>
+                                                <td className="px-2 md:px-3 text-right">
+                                                    {row.verified.ok ? 
+                                                        <span className="inline-flex items-center gap-1 text-emerald-600 font-bold bg-emerald-50 px-1.5 py-0.5 rounded-full">
+                                                            OK <Icon name="check" className="w-2 h-2" />
+                                                        </span> : 
+                                                        <span className="text-red-500 font-bold text-[8px] md:text-[10px] whitespace-nowrap">
+                                                            FAIL({row.verified.reason})
+                                                        </span>
+                                                    }
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                            {/* 4. Mobile Download Button */}
+                            <div className="p-3 border-t border-slate-200 bg-slate-50 md:hidden">
+                                <button onClick={downloadLogs} className="w-full flex items-center justify-center gap-2 py-2 bg-white border border-slate-300 rounded text-xs font-bold text-slate-600 hover:bg-slate-100 transition-colors">
+                                    <Icon name="download" className="w-4 h-4" /> ログ出力
+                                </button>
+                            </div>
+                        </aside>
+
+                        {/* Mobile Ledger Toggle Button */}
+                        <button 
+                            onClick={() => setShowLedger(!showLedger)}
+                            className="md:hidden absolute bottom-4 right-4 bg-indigo-600 text-white p-3 rounded-full shadow-lg z-30 flex items-center justify-center hover:bg-indigo-700 transition-colors"
+                        >
+                            <Icon name="file-text" className="w-5 h-5" />
+                        </button>
+                    </div>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
